@@ -57,6 +57,14 @@ def bits_for_key(key: str, expert_bits: int, high_bits: int) -> int:
         "router.gate",
         "expert_bias",
         "norm",
+        # qwen3_5_moe-family MoE (Qwen3NextSparseMoeBlock): router gate is ".mlp.gate."
+        # (no "router." segment, doesn't match "router.gate" above) and the small
+        # sigmoid shared-expert gate is ".mlp.shared_expert_gate." (no Hy3 analogue,
+        # doesn't match "shared_mlp" above). Both are discrete-decision / small-precision-
+        # sensitive paths, same role as router.gate -- the checkpoint's own native quant
+        # already keeps both at high-bits (8-bit, not bulk 4-bit); this preserves that.
+        ".mlp.gate.",
+        "shared_expert_gate",
     )
     return high_bits if any(marker in key for marker in high_markers) else expert_bits
 
@@ -92,6 +100,13 @@ def main() -> None:
     old_cfg = dict(cfg)
     cfg["hy3_mixed_quant"] = plan
 
+    model_root = Path(args.model)
+    src_index_path = model_root / "model.safetensors.index.json"
+    src_weight_map = (
+        json.loads(src_index_path.read_text())["weight_map"] if src_index_path.exists() else {}
+    )
+    shard_cache: dict[str, dict] = {}
+
     weight_map = {}
     total_size = 0
     quant_config = {}
@@ -115,6 +130,18 @@ def main() -> None:
                 continue
             old_params = quant_params_for_key(old_cfg, key, tensor, tensors[scale_key])
             old_biases = tensors.get(bias_key)
+            if old_biases is None and bias_key in src_weight_map:
+                # A tensor's weight/scales/biases aren't guaranteed to share a
+                # shard (verified: exactly one tensor in the qwen35b sibling,
+                # layers.22.linear_attn.in_proj_qkv, has weight+scales in shard
+                # 2 but biases in shard 3 -- a pre-existing sharding artifact,
+                # not something pruning/healing did). Load the stray tensor
+                # from its real shard rather than assuming co-location.
+                other_shard = model_root / src_weight_map[bias_key]
+                if other_shard.name != shard.name:
+                    old_biases = shard_cache.setdefault(
+                        other_shard.name, mx.load(str(other_shard))
+                    ).get(bias_key)
             tensor = mx.dequantize(
                 tensor,
                 tensors[scale_key],
