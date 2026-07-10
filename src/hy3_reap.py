@@ -161,5 +161,12 @@ def is_expert_axis_tensor(key: str, shape: tuple[int, ...], old_num_experts: int
         ".mlp.router.gate.",
         ".mlp.router.expert_bias",
         ".mlp.expert_bias",
+        # qwen3_5_moe's router gate is ".mlp.gate." (no "router." segment) -- without this,
+        # the router would be silently left at the OLD expert count while switch_mlp gets
+        # pruned to the new count, a shape mismatch that corrupts the model. Safe against
+        # false positives: shared_expert_gate/gate_proj don't contain this exact substring
+        # (verified), and the shape[0]==old_num_experts guard above excludes shared_expert's
+        # own tensors (shape[0]==1) regardless.
+        ".mlp.gate.",
     )
     return any(marker in key for marker in markers)
