@@ -15,6 +15,14 @@ from hy3_reap import build_plan, is_expert_axis_tensor, layer_from_key, load_sal
 from hy3_weight_store import copy_non_weight_files, iter_weight_shards, load_config
 
 
+def _lm_cfg(cfg: dict) -> dict:
+    """The language-model config sub-dict for vision-wrapped checkpoints (e.g. the
+    qwen35b sibling nests num_experts/num_hidden_layers/etc. under "text_config"
+    since it's a VL-capable architecture), or `cfg` itself for flat configs like
+    Hy3's. Read-only helper -- callers must copy before mutating (see main())."""
+    return cfg.get("text_config", cfg)
+
+
 DEFAULT_PROTECTED_FACETS = [
     "coding",
     "math",
@@ -44,15 +52,16 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = load_config(args.model)
-    if int(cfg.get("num_nextn_predict_layers") or 0) > 0:
+    lm_cfg = _lm_cfg(cfg)
+    if int(lm_cfg.get("num_nextn_predict_layers") or 0) > 0:
         raise SystemExit(
             f"{args.model}: num_nextn_predict_layers="
-            f"{cfg['num_nextn_predict_layers']} — pruning a source with an MTP "
+            f"{lm_cfg['num_nextn_predict_layers']} — pruning a source with an MTP "
             "sidecar would emit unpruned mtp.* experts against a pruned config "
             "and break loading. Prune the AR view (models/hy3-mlx-base-ar) or "
             "resolve the sidecar strategy (backlog #27) first."
         )
-    old_num_experts = int(cfg["num_experts"])
+    old_num_experts = int(lm_cfg["num_experts"])
     protected_facets = [] if args.no_soul_protection else (
         args.protected_facets or DEFAULT_PROTECTED_FACETS
     )
@@ -78,8 +87,8 @@ def main() -> None:
     # Coverage guard before the multi-hour write: a partial or stale saliency
     # file yields a plan missing MoE layers, which would prune some layers and
     # leave others at 192 experts — a config mismatch that corrupts the model.
-    n_hidden = int(cfg["num_hidden_layers"])
-    first_dense = int(cfg.get("first_k_dense_replace", 0))
+    n_hidden = int(lm_cfg["num_hidden_layers"])
+    first_dense = int(lm_cfg.get("first_k_dense_replace", 0))
     expected = set(range(first_dense, n_hidden))
     planned = {lp.layer for lp in plan.layers}
     missing = expected - planned
@@ -93,7 +102,14 @@ def main() -> None:
 
     copy_non_weight_files(args.model, out)
     new_cfg = cfg.copy()
-    new_cfg["num_experts"] = plan.new_num_experts
+    if "text_config" in new_cfg:
+        # Shallow-copy the nested dict too -- cfg.copy() above only copies the
+        # top level, so without this, mutating new_cfg["text_config"] would
+        # also mutate the original cfg["text_config"] (same shared dict object).
+        new_cfg["text_config"] = dict(new_cfg["text_config"])
+        new_cfg["text_config"]["num_experts"] = plan.new_num_experts
+    else:
+        new_cfg["num_experts"] = plan.new_num_experts
     new_cfg["hy3_reap"] = plan.to_json()
     (out / "config.json").write_text(json.dumps(new_cfg, indent=2) + "\n")
 

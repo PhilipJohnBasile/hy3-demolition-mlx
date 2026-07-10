@@ -78,13 +78,25 @@ def main() -> None:
 
     layers = {}
     moe_cls = None
+    moe_kind = None  # "hy3" (router.expert_bias) or "qwen3_next" (plain gate Linear)
     for i, layer in enumerate(model.layers):
         mlp = getattr(layer, "mlp", None)
         router = getattr(mlp, "router", None)
+        gate = getattr(mlp, "gate", None)
         if router is not None:
             setattr(mlp, "_hy3_reap_layer", i)
             moe_cls = mlp.__class__
+            moe_kind = "hy3"
             n = router.expert_bias.shape[0]
+            layers[i] = {**zero_bucket(n), "facets": {}}
+        elif gate is not None and hasattr(mlp, "switch_mlp"):
+            # qwen3_next-family MoE (Qwen3NextSparseMoeBlock, used by qwen3_5/qwen3_5_moe
+            # too): no router object, no expert_bias -- gate is a plain nn.Linear whose
+            # output width IS num_experts. Confirmed via mlx_lm/models/qwen3_next.py.
+            setattr(mlp, "_hy3_reap_layer", i)
+            moe_cls = mlp.__class__
+            moe_kind = "qwen3_next"
+            n = gate.weight.shape[0]
             layers[i] = {**zero_bucket(n), "facets": {}}
 
     if not layers or moe_cls is None:
@@ -97,7 +109,7 @@ def main() -> None:
     # L2 norm of the selected expert's output: S_j = mean over routed tokens
     # of g_j(x) * ||f_j(x)||. Replicate the MoE forward once (a wrapped
     # re-call would double prefill cost) and accumulate both.
-    def recording_call(self, x):
+    def recording_call_hy3(self, x):
         if self.sharding_group is not None:
             return original_call(self, x)
         inds, scores = self.router(x)
@@ -124,6 +136,47 @@ def main() -> None:
         if self.shared_mlp is not None:
             out = out + self.shared_mlp(x)
         return out.astype(x.dtype)
+
+    # Faithful port of Qwen3NextSparseMoeBlock.__call__ (mlx_lm/models/qwen3_next.py),
+    # with the same counts/score_sum/reap_sum accumulation as the Hy3 path above spliced
+    # in right after switch_mlp -- same criterion, different architecture's forward pass.
+    def recording_call_qwen3_next(self, x):
+        if self.sharding_group is not None:
+            return original_call(self, x)
+        gates = self.gate(x)
+        gates = mx.softmax(gates, axis=-1, precise=True)
+        k = self.top_k
+        inds = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
+        scores = mx.take_along_axis(gates, inds, axis=-1)
+        if self.norm_topk_prob:
+            scores = scores / scores.sum(axis=-1, keepdims=True)
+        y = self.switch_mlp(x, inds)
+        layer_idx = getattr(self, "_hy3_reap_layer", None)
+        if layer_idx is not None:
+            norms = mx.linalg.norm(y.astype(mx.float32), axis=-1)
+            mx.eval(inds, scores, norms)
+            idx_rows = inds.reshape(-1).tolist()
+            score_rows = scores.reshape(-1).tolist()
+            norm_rows = norms.reshape(-1).tolist()
+            bucket = layers[layer_idx]
+            facet_bucket = bucket["facets"].setdefault(
+                active_facet, zero_bucket(len(bucket["counts"]))
+            )
+            for idx, score, norm in zip(idx_rows, score_rows, norm_rows):
+                contribution = float(score) * float(norm)
+                for b in (bucket, facet_bucket):
+                    b["counts"][idx] += 1
+                    b["score_sum"][idx] += float(score)
+                    b["reap_sum"][idx] += contribution
+        y = (y * scores[..., None]).sum(axis=-2)
+        shared_y = self.shared_expert(x)
+        shared_y = mx.sigmoid(self.shared_expert_gate(x)) * shared_y
+        y = y + shared_y
+        if self.sharding_group is not None:
+            y = mx.distributed.all_sum(y, group=self.sharding_group)
+        return y
+
+    recording_call = recording_call_hy3 if moe_kind == "hy3" else recording_call_qwen3_next
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
