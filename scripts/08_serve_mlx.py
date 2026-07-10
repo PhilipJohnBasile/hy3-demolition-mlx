@@ -30,6 +30,14 @@ def main() -> None:
     parser.add_argument("--prompt-cache-bytes", type=int)
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument(
+        "--chat-template-args",
+        default='{"reasoning_effort":"no_think"}',
+        help="JSON kwargs merged into apply_chat_template for every request. Hy3's "
+        "own template reads reasoning_effort (the default); non-Hy3 checkpoints "
+        "(e.g. Qwen3-family siblings) use enable_thinking instead -- pass "
+        '\'{"enable_thinking":false}\' for those.',
+    )
+    parser.add_argument(
         "--wired-limit",
         action="store_true",
         help="Use mlx_lm.server's default wired-limit pinning.",
@@ -55,6 +63,7 @@ def main() -> None:
                 prefill_step_size=args.prefill_step_size,
                 prompt_cache_size=args.prompt_cache_size,
                 prompt_cache_bytes=args.prompt_cache_bytes,
+                chat_template_args=args.chat_template_args,
                 log_level=args.log_level,
                 no_wired_limit=not args.wired_limit,
                 dry_run=args.dry_run,
